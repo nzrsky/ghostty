@@ -59,7 +59,7 @@ jobs:
 
       - name: Package
         run: |
-          ditto -c -k --keepParent macos/GhosttyKit.xcframework GhosttyKit.xcframework.zip
+          ditto -c -k --norsrc --noextattr --noqtn --keepParent macos/GhosttyKit.xcframework GhosttyKit.xcframework.zip
           swift package compute-checksum GhosttyKit.xcframework.zip > checksum.txt
           shasum -a 256 GhosttyKit.xcframework.zip >> checksum.txt
           cat checksum.txt
