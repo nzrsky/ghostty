@@ -15,7 +15,9 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-26
+    # macos-15: macos-26 arm64 runners often sit in the queue for capacity; the newest Xcode on the
+    # image (selected below) brings the macOS 26 SDK the build needs.
+    runs-on: macos-15
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
