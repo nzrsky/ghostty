@@ -1,6 +1,9 @@
 # Builds GhosttyKit.xcframework (universal, release) for Sheepdog from this fork and publishes it as a
 # GitHub release with its SwiftPM checksum, so the app can use it as a binaryTarget(url:checksum:).
 # Runs on a tag named sheepdog-ghosttykit-<anything>, from the tagged commit.
+#
+# The build job runs third-party code (actions, Zig packages) with a read-only token; only the small
+# release job, which runs no build code, can write. Actions are pinned to commit SHAs.
 name: Sheepdog GhosttyKit
 
 on:
@@ -8,14 +11,16 @@ on:
     tags: ["sheepdog-ghosttykit-*"]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
     runs-on: macos-26
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Select the newest Xcode
         run: |
@@ -30,18 +35,25 @@ jobs:
           xcrun -f metal >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
           xcrun -f metal
 
-      - name: Zig version from build.zig.zon
-        id: zig
-        run: echo "version=$(sed -n 's/.*minimum_zig_version = "\(.*\)".*/\1/p' build.zig.zon)" >> "$GITHUB_OUTPUT"
+      - name: Versions from build.zig.zon
+        id: v
+        run: |
+          echo "zig=$(sed -n 's/.*minimum_zig_version = "\(.*\)".*/\1/p' build.zig.zon)" >> "$GITHUB_OUTPUT"
+          app="$(sed -n 's/^ *\.version = "\(.*\)".*/\1/p' build.zig.zon)"
+          # Explicit, so Ghostty's build does not read the version from git tags: our release tag is
+          # not a vX.Y.Z tag and would stop the build.
+          echo "app=${app}+sheepdog.${GITHUB_SHA::9}" >> "$GITHUB_OUTPUT"
 
-      - uses: mlugg/setup-zig@v2
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
-          version: ${{ steps.zig.outputs.version }}
+          version: ${{ steps.v.outputs.zig }}
 
       - name: Build GhosttyKit
+        env:
+          APP_VERSION: ${{ steps.v.outputs.app }}
         run: |
           zig build -Demit-xcframework=true -Demit-macos-app=false -Dxcframework-target=universal \
-            -Doptimize=ReleaseFast -Dsentry=false -Di18n=false
+            -Doptimize=ReleaseFast -Dsentry=false -Di18n=false -Dversion-string="$APP_VERSION"
 
       - name: Package
         run: |
@@ -51,11 +63,41 @@ jobs:
           cat checksum.txt
           du -sh macos/GhosttyKit.xcframework GhosttyKit.xcframework.zip
 
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ghosttykit
+          path: |
+            GhosttyKit.xcframework.zip
+            checksum.txt
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ghosttykit
+
+      # The tag must still name the commit that was built; never let the release recreate or follow
+      # a moved tag.
+      - name: Check the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tagged="$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" -q .sha)"
+          if [ "$tagged" != "$GITHUB_SHA" ]; then
+            echo "tag $GITHUB_REF_NAME now points at $tagged, built $GITHUB_SHA" >&2
+            exit 1
+          fi
+
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" GhosttyKit.xcframework.zip checksum.txt \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
             --title "$GITHUB_REF_NAME" \
-            --notes "GhosttyKit.xcframework (universal, ReleaseFast, no Sentry or i18n) built from ${GITHUB_SHA}. SwiftPM checksum is the first line of checksum.txt." \
-            --prerelease
+            --notes "GhosttyKit.xcframework (universal, ReleaseFast, no Sentry or i18n) built from ${GITHUB_SHA}. SwiftPM checksum is the first line of checksum.txt."
