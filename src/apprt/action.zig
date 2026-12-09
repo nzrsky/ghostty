@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const build_config = @import("../build_config.zig");
 const assert = @import("../quirks.zig").inlineAssert;
 const apprt = @import("../apprt.zig");
@@ -488,10 +489,8 @@ pub const Action = union(Key) {
         // At the time of writing, we don't promise ABI compatibility
         // so we can change this but I want to be aware of it.
         assert(@sizeOf(CValue) == switch (@sizeOf(usize)) {
-            // ProgramStatus.C is 28 bytes. Targets that align u64 to 8
-            // bytes round the union up to 32.
-            4 => if (@alignOf(u64) == 8) 32 else 28,
-            8 => 48,
+            4 => 24,
+            8 => 24,
             else => unreachable,
         });
     }
@@ -886,6 +885,10 @@ pub const ProgramStatus = struct {
     /// One line of text for people. Untrusted program output.
     message: [:0]const u8 = "",
 
+    /// The same report for the C API, which `cval` points to. Like the
+    /// strings, it lives in the caller's `Buffers`.
+    c: *const CStatus,
+
     const program_status = terminal.osc.program_status;
     const Report = program_status.Report;
 
@@ -925,11 +928,13 @@ pub const ProgramStatus = struct {
         app: [program_status.max_app_bytes + 1]u8,
         title: [program_status.max_title_bytes + 1]u8,
         message: [program_status.max_msg_bytes + 1]u8,
+        c: CStatus,
     };
 
     /// Convert a parsed report. The strings point into `bufs`.
     pub fn init(report: Report, bufs: *Buffers) ProgramStatus {
-        return .{
+        const result: ProgramStatus = .{
+            .c = &bufs.c,
             .state = switch (report.state) {
                 inline else => |tag| @field(State, @tagName(tag)),
             },
@@ -942,6 +947,16 @@ pub const ProgramStatus = struct {
             .title = textZ(report, .title, &bufs.title),
             .message = textZ(report, .msg, &bufs.message),
         };
+        bufs.c = .{
+            .state = result.state,
+            .kind = result.kind,
+            .progress = if (result.progress) |v| @intCast(v) else -1,
+            .id = result.id.ptr,
+            .app = result.app.ptr,
+            .title = result.title.ptr,
+            .message = result.message.ptr,
+        };
+        return result;
     }
 
     fn copyZ(buf: []u8, value: []const u8) [:0]const u8 {
@@ -966,7 +981,7 @@ pub const ProgramStatus = struct {
     }
 
     // Sync with: ghostty_action_program_status_s
-    pub const C = extern struct {
+    pub const CStatus = extern struct {
         state: State,
         kind: Kind,
         progress: i8,
@@ -976,16 +991,13 @@ pub const ProgramStatus = struct {
         message: [*:0]const u8,
     };
 
+    /// The action union only holds a pointer, because the struct is
+    /// larger than every other member and would grow the union for all
+    /// actions.
+    pub const C = *const CStatus;
+
     pub fn cval(self: ProgramStatus) C {
-        return .{
-            .state = self.state,
-            .kind = self.kind,
-            .progress = if (self.progress) |v| @intCast(v) else -1,
-            .id = self.id.ptr,
-            .app = self.app.ptr,
-            .title = self.title.ptr,
-            .message = self.message.ptr,
-        };
+        return self.c;
     }
 
     test "init from a report" {
@@ -1036,6 +1048,35 @@ pub const ProgramStatus = struct {
         try testing.expectEqualStrings("", v.title);
         try testing.expectEqualStrings("", v.message);
         try testing.expectEqual(@as(i8, -1), v.cval().progress);
+    }
+
+    test "ghostty.h ProgramStatus layout" {
+        // Same as lib.checkGhosttyHEnum: these need libc for ghostty.h.
+        if (comptime builtin.cpu.arch.isWasm()) return error.SkipZigTest;
+        if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+
+        const testing = std.testing;
+        const c = @import("ghostty-h");
+
+        const H = c.ghostty_action_program_status_s;
+        try testing.expectEqual(@sizeOf(H), @sizeOf(CStatus));
+        try testing.expectEqual(@alignOf(H), @alignOf(CStatus));
+        inline for (@typeInfo(CStatus).@"struct".field_names) |name| {
+            try testing.expectEqual(@offsetOf(H, name), @offsetOf(CStatus, name));
+        }
+
+        // The union member is a pointer, so the union keeps its size.
+        try testing.expectEqual(@sizeOf(c.ghostty_action_u), @sizeOf(Action.CValue));
+        try testing.expectEqual(@alignOf(c.ghostty_action_u), @alignOf(Action.CValue));
+        try testing.expectEqual(@sizeOf(c.ghostty_action_s), @sizeOf(Action.C));
+        try testing.expectEqual(
+            @offsetOf(c.ghostty_action_s, "action"),
+            @offsetOf(Action.C, "value"),
+        );
+        try testing.expectEqual(
+            @sizeOf(@FieldType(c.ghostty_action_u, "program_status")),
+            @sizeOf(*const CStatus),
+        );
     }
 };
 

@@ -991,8 +991,9 @@ typedef enum {
 // apprt.action.ProgramStatus.C
 //
 // A program status report (OSC 7501). Strings are never NULL: text the
-// program didn't send is an empty string. All strings are only valid
-// during the action callback.
+// program didn't send is an empty string. The action holds a pointer to
+// this struct; the struct and all strings are only valid during the
+// action callback.
 typedef struct {
   ghostty_action_program_status_state_e state;
   // Only set for BLOCKED, otherwise NONE.
@@ -1129,7 +1130,8 @@ typedef union {
   ghostty_action_readonly_e readonly;
   ghostty_action_open_config_e open_config;
   ghostty_action_window_theme_e set_window_theme;
-  ghostty_action_program_status_s program_status;
+  // A pointer, so that the union doesn't grow for every action.
+  const ghostty_action_program_status_s* program_status;
 } ghostty_action_u;
 
 typedef struct {
