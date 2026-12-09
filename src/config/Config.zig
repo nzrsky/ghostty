@@ -3111,6 +3111,19 @@ keybind: Keybinds = .{},
 /// Available since: 1.4.0
 @"vt-xt-checksum-report": bool = false,
 
+/// If true, the running program can report what it is doing (working,
+/// done, waiting on the user, and so on) with the program status protocol
+/// (OSC 7501), and Ghostty answers the program's query for support.
+/// Reports are passed on to the application runtime, which decides
+/// whether and how to show them.
+///
+/// This is disabled by default because no Ghostty application shows
+/// these reports yet. While it is disabled the sequences are ignored, so
+/// programs don't send reports that nothing uses.
+///
+/// Available since: 1.5.0
+@"vt-program-status-report": bool = false,
+
 /// How the checksum reported for DECRQCRA (see `vt-xt-checksum-report`) is
 /// calculated. This is the calculation used after a reset, like xterm's
 /// `checksumExtension` resource. A running program can change it with

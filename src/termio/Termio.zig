@@ -194,6 +194,7 @@ pub const DerivedConfig = struct {
     clipboard_write_limit: usize,
     enquiry_response: []const u8,
     xt_checksum_report: bool,
+    program_status_report: bool,
     xt_checksum_extension: terminalpkg.xt_checksum.Flags,
     conditional_state: configpkg.ConditionalState,
 
@@ -233,6 +234,7 @@ pub const DerivedConfig = struct {
             .clipboard_write_limit = config.@"clipboard-write-limit-bytes".value,
             .enquiry_response = try alloc.dupe(u8, config.@"enquiry-response"),
             .xt_checksum_report = config.@"vt-xt-checksum-report",
+            .program_status_report = config.@"vt-program-status-report",
             .xt_checksum_extension = xtChecksumFlags(config.@"vt-xt-checksum-extension"),
             .conditional_state = config._conditional_state,
 
@@ -325,6 +327,7 @@ pub fn init(self: *Termio, alloc: Allocator, opts: termio.Options) !void {
         .clipboard_write_limit = opts.config.clipboard_write_limit,
         .enquiry_response = opts.config.enquiry_response,
         .xt_checksum_report = opts.config.xt_checksum_report,
+        .program_status_report = opts.config.program_status_report,
     };
 
     const thread_enter_state = try ThreadEnterState.create(

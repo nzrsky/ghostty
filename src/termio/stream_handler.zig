@@ -59,6 +59,10 @@ pub const StreamHandler = struct {
     /// and XTCHECKSUM may change how it's calculated.
     xt_checksum_report: bool,
 
+    /// Whether to answer the program status query (OSC 7501) and pass
+    /// reports on to the surface.
+    program_status_report: bool,
+
     //---------------------------------------------------------------
     // Internal state
 
@@ -93,6 +97,11 @@ pub const StreamHandler = struct {
     /// this to determine if we need to default the window title.
     seen_title: bool = false,
 
+    /// A program status clear without an id that the full surface mailbox
+    /// didn't take. It is sent before the next status message. See
+    /// `programStatusPush`.
+    program_status_clear_pending: bool = false,
+
     pub const Stream = terminal.Stream(StreamHandler);
 
     /// True if we have tmux control mode built in.
@@ -125,6 +134,7 @@ pub const StreamHandler = struct {
         self.clipboard_write_limit = config.clipboard_write_limit;
         self.enquiry_response = config.enquiry_response;
         self.xt_checksum_report = config.xt_checksum_report;
+        self.program_status_report = config.program_status_report;
         self.terminal.setDefaultCursorStyle(config.cursor_style);
         self.terminal.setDefaultCursorBlink(config.cursor_blink);
         self.terminal.setDefaultXtChecksum(config.xt_checksum_extension);
@@ -951,9 +961,7 @@ pub const StreamHandler = struct {
         // Clear the progress bar
         self.progressReport(.{ .state = .remove });
 
-        // A full reset removes every program status record, as in
-        // libghostty-vt: a clear report without an id.
-        try self.programStatus(.{ .report = .{ .state = .clear } });
+        try self.programStatusReset();
     }
 
     /// Record a Kitty clipboard protocol session grant so future
@@ -1965,13 +1973,70 @@ pub const StreamHandler = struct {
         self: *StreamHandler,
         cmd: terminal.osc.Command.ProgramStatus,
     ) !void {
-        switch (cmd) {
-            .report => |report| self.surfaceMessageWriter(.{
-                .program_status = try .init(self.alloc, report),
-            }),
+        // When disabled we ignore the sequence completely, as if we didn't
+        // support it, so programs don't send reports nothing uses.
+        if (!self.program_status_report) return;
 
+        switch (cmd) {
+            .report => |report| try self.programStatusPush(report),
             .query => |terminator| self.programStatusQuery(terminator),
         }
+    }
+
+    /// Remove every program status record, as in libghostty-vt: a clear
+    /// report without an id. Called for both a full reset from the
+    /// program (RIS) and the reset binding.
+    ///
+    /// This must be called with the renderer state mutex held, after the
+    /// terminal was reset. Status messages are only sent with that mutex
+    /// held (see `programStatusPush`), so this clear is queued after every
+    /// report from before the reset and before every report after it.
+    pub fn programStatusReset(self: *StreamHandler) Allocator.Error!void {
+        if (!self.program_status_report) return;
+        try self.programStatusPush(.{ .state = .clear });
+    }
+
+    /// Send a program status report to the surface without ever waiting
+    /// for room in its mailbox. If the reader thread waited here while the
+    /// app thread closed the surface, the app thread would join this
+    /// thread and never drain the mailbox. Status reports are frequent and
+    /// each one replaces the last, so if the app thread is far behind we
+    /// drop them: the record shows the previous report until the program
+    /// sends another.
+    ///
+    /// A clear without an id is the exception, because a dropped one would
+    /// leave every record behind, possibly forever. We remember it and send
+    /// it before the next status message, dropping that message if the
+    /// clear still doesn't fit so it can't arrive before the clear.
+    /// Dropped clears with an id aren't kept: turning them into a clear of
+    /// every record would remove records the program still reports.
+    fn programStatusPush(
+        self: *StreamHandler,
+        report: terminal.osc.Command.ProgramStatus.Report,
+    ) Allocator.Error!void {
+        if (self.program_status_clear_pending) {
+            if (!try self.programStatusTryPush(.{ .state = .clear })) return;
+            self.program_status_clear_pending = false;
+        }
+
+        if (try self.programStatusTryPush(report)) return;
+        if (report.state != .clear) return;
+        const id: []const u8 = report.readOption(.id) orelse "";
+        if (id.len == 0) self.program_status_clear_pending = true;
+    }
+
+    /// Returns false, after freeing the message, if the mailbox is full.
+    fn programStatusTryPush(
+        self: *StreamHandler,
+        report: terminal.osc.Command.ProgramStatus.Report,
+    ) Allocator.Error!bool {
+        const msg: apprt.surface.Message = .{
+            .program_status = try .init(self.alloc, report),
+        };
+        if (self.surface_mailbox.push(msg, .{ .instant = {} }) > 0) return true;
+        log.debug("surface mailbox full, dropping program status report", .{});
+        msg.deinit();
+        return false;
     }
 
     /// Answer the OSC 7501 support query with the same fixed bytes
@@ -2227,4 +2292,204 @@ test "program status query replies with the query's terminator" {
     }
 
     try testing.expect(mailbox.spsc.queue.pop(global.io()) == null);
+}
+
+/// A stream whose handler sends to real surface and termio mailboxes, for
+/// the program status tests. Initialized in place because the handler
+/// points into it.
+const ProgramStatusTest = struct {
+    const App = @import("../App.zig");
+    const CoreSurface = @import("../Surface.zig");
+
+    app_mailbox: *App.Mailbox.Queue,
+    termio_mailbox: termio.Mailbox,
+    mutex: std.Io.Mutex,
+    renderer_state: renderer.State,
+    rt_app: apprt.App,
+    surface: *CoreSurface,
+    terminal: terminal.Terminal,
+    stream: StreamHandler.Stream,
+
+    fn init(self: *ProgramStatusTest, enabled: bool) !void {
+        const alloc = std.testing.allocator;
+
+        self.app_mailbox = try App.Mailbox.Queue.create(alloc);
+        errdefer self.app_mailbox.destroy(alloc);
+        self.termio_mailbox = try .initSPSC(alloc);
+        errdefer self.termio_mailbox.deinit(alloc);
+        self.terminal = try .init(global.io(), alloc, .{ .cols = 10, .rows = 3 });
+        errdefer self.terminal.deinit(alloc);
+
+        // Only the id is read, to address messages to the surface.
+        self.surface = try alloc.create(CoreSurface);
+        self.surface.id = 1;
+
+        // The stream runs with the renderer state mutex held, as on the
+        // reader thread.
+        self.mutex = .init;
+        self.mutex.lockUncancelable(global.io());
+        self.renderer_state = .{ .mutex = &self.mutex, .terminal = &self.terminal };
+        self.rt_app = .{};
+        self.stream = .init(.{
+            .allocator = alloc,
+            .handler = .{
+                .alloc = alloc,
+                .size = undefined,
+                .terminal = &self.terminal,
+                .termio_mailbox = &self.termio_mailbox,
+                .surface_mailbox = .{
+                    .surface = self.surface,
+                    .app = .{ .rt_app = &self.rt_app, .mailbox = self.app_mailbox },
+                },
+                .renderer_state = &self.renderer_state,
+                .renderer_mailbox = undefined,
+                .renderer_wakeup = undefined,
+                .enquiry_response = "",
+                .osc_color_report_format = .none,
+                .clipboard_write = .deny,
+                .clipboard_write_limit = 0,
+                .xt_checksum_report = false,
+                .program_status_report = enabled,
+            },
+        });
+    }
+
+    fn deinit(self: *ProgramStatusTest) void {
+        const alloc = std.testing.allocator;
+        self.stream.deinit();
+        while (self.app_mailbox.pop(global.io())) |msg| msg.surface_message.message.deinit();
+        while (self.termio_mailbox.spsc.queue.pop(global.io())) |msg| msg.deinit();
+        self.mutex.unlock(global.io());
+        alloc.destroy(self.surface);
+        self.terminal.deinit(alloc);
+        self.termio_mailbox.deinit(alloc);
+        self.app_mailbox.destroy(alloc);
+    }
+
+    /// The next program status message for the surface, skipping others.
+    /// The caller frees it.
+    fn nextStatus(self: *ProgramStatusTest) ?apprt.surface.Message.ProgramStatus {
+        while (self.app_mailbox.pop(global.io())) |msg| switch (msg.surface_message.message) {
+            .program_status => |v| return v,
+            else => |v| v.deinit(),
+        };
+        return null;
+    }
+
+    /// Read the next program status message as the apprt would get it.
+    fn expectStatus(
+        self: *ProgramStatusTest,
+        state: apprt.action.ProgramStatus.State,
+        id: []const u8,
+    ) !void {
+        const msg = self.nextStatus() orelse return error.TestExpectedStatus;
+        defer msg.data.deinit();
+        var bufs: apprt.action.ProgramStatus.Buffers = undefined;
+        const action: apprt.action.ProgramStatus = .init(msg.report(), &bufs);
+        try std.testing.expectEqual(state, action.cval().state);
+        try std.testing.expectEqualStrings(id, std.mem.span(action.cval().id));
+    }
+};
+
+/// A report whose body (after `7501;`) is exactly `len` bytes long: an id
+/// to round the length, then base64 of "xxx" for the message.
+fn programStatusSequence(comptime len: usize) []const u8 {
+    const fixed = "state=working:id=:msg=".len;
+    const id_len = (len - fixed - 1) % 4 + 1;
+    const id: [id_len]u8 = @splat('a');
+    var msg: [len - fixed - id_len]u8 = undefined;
+    for (0..msg.len / 4) |i| msg[i * 4 ..][0..4].* = "eHh4".*;
+    const final = msg;
+    return "\x1b]7501;state=working:id=" ++ &id ++ ":msg=" ++ &final ++ "\x1b\\";
+}
+
+test "program status disabled ignores queries, reports and resets" {
+    const testing = std.testing;
+
+    var t: ProgramStatusTest = undefined;
+    try t.init(false);
+    defer t.deinit();
+
+    t.stream.nextSlice("\x1b]7501;?\x1b\\\x1b]7501;state=working\x1b\\\x1bc");
+    try t.stream.handler.programStatusReset();
+
+    try testing.expect(t.nextStatus() == null);
+    while (t.termio_mailbox.spsc.queue.pop(global.io())) |msg| {
+        defer msg.deinit();
+        // A full reset reports the color scheme, never a status reply.
+        try testing.expect(msg == .color_scheme_report);
+    }
+}
+
+test "program status report bodies at the inline storage boundary" {
+    const testing = std.testing;
+
+    var t: ProgramStatusTest = undefined;
+    try t.init(true);
+    defer t.deinit();
+
+    const Small = apprt.surface.Message.WriteReq.Small;
+    inline for (.{ Small.Max, Small.Max + 1 }) |len| {
+        t.stream.nextSlice(comptime programStatusSequence(len));
+        const msg = t.nextStatus().?;
+        defer msg.data.deinit();
+        try testing.expectEqual(len, msg.data.slice().len);
+        try testing.expect(if (len <= Small.Max) msg.data == .small else msg.data == .alloc);
+
+        var bufs: apprt.action.ProgramStatus.Buffers = undefined;
+        const action: apprt.action.ProgramStatus = .init(msg.report(), &bufs);
+        const c = action.cval();
+        try testing.expectEqual(.working, c.state);
+        const text = std.mem.span(c.message);
+        try testing.expect(text.len > 0);
+        for (text) |ch| try testing.expectEqual('x', ch);
+    }
+    try testing.expect(t.nextStatus() == null);
+}
+
+test "program status reports are dropped when the surface mailbox is full" {
+    const testing = std.testing;
+
+    var t: ProgramStatusTest = undefined;
+    try t.init(true);
+    defer t.deinit();
+
+    // Fill the mailbox, as when the app thread is busy closing the
+    // surface. Waiting for room here would never return.
+    while (t.app_mailbox.push(global.io(), .{ .surface_message = .{
+        .surface_id = t.surface.id,
+        .message = .ring_bell,
+    } }, .{ .instant = {} }) > 0) {}
+
+    // Allocated bodies are freed, which the testing allocator checks.
+    t.stream.nextSlice(comptime programStatusSequence(300));
+    t.stream.nextSlice("\x1b]7501;state=clear:id=a\x1b\\");
+    try t.stream.handler.programStatusReset();
+    try testing.expect(t.stream.handler.program_status_clear_pending);
+    try testing.expect(t.nextStatus() == null);
+
+    // The clear of every record is sent before the next report.
+    t.stream.nextSlice("\x1b]7501;state=done:id=b\x1b\\");
+    try t.expectStatus(.clear, "");
+    try t.expectStatus(.done, "b");
+    try testing.expect(t.nextStatus() == null);
+    try testing.expect(!t.stream.handler.program_status_clear_pending);
+}
+
+test "program status full reset clears after earlier reports" {
+    const testing = std.testing;
+
+    var t: ProgramStatusTest = undefined;
+    try t.init(true);
+    defer t.deinit();
+
+    t.stream.nextSlice("\x1b]7501;state=working:id=a\x07\x1bc\x1b]7501;state=idle\x07");
+    try t.expectStatus(.working, "a");
+    try t.expectStatus(.clear, "");
+    try t.expectStatus(.idle, "");
+
+    // The reset binding sends the same clear.
+    try t.stream.handler.programStatusReset();
+    try t.expectStatus(.clear, "");
+    try testing.expect(t.nextStatus() == null);
 }

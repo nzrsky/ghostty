@@ -5080,6 +5080,13 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
             self.renderer_state.mutex.lockUncancelable(global.io());
             defer self.renderer_state.mutex.unlock(global.io());
             self.renderer_state.terminal.fullReset();
+
+            // Like a reset from the program. This is safe on this thread
+            // because we hold the renderer state mutex, and it never waits
+            // for room in our own mailbox.
+            self.io.terminal_stream.handler.programStatusReset() catch |err| {
+                log.warn("error clearing program status err={}", .{err});
+            };
         },
 
         .start_search => {
