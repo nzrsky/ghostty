@@ -1,0 +1,61 @@
+# Builds GhosttyKit.xcframework (universal, release) for Sheepdog from this fork and publishes it as a
+# GitHub release with its SwiftPM checksum, so the app can use it as a binaryTarget(url:checksum:).
+# Runs on a tag named sheepdog-ghosttykit-<anything>, from the tagged commit.
+name: Sheepdog GhosttyKit
+
+on:
+  push:
+    tags: ["sheepdog-ghosttykit-*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select the newest Xcode
+        run: |
+          xcode="$(find /Applications -maxdepth 1 -name 'Xcode*.app' -print | sort -V | tail -1)"
+          if [ -z "$xcode" ]; then echo "no Xcode under /Applications" >&2; exit 1; fi
+          sudo xcode-select -s "$xcode/Contents/Developer"
+          xcodebuild -version
+
+      # The shaders are compiled with xcrun metal, which newer Xcodes ship as a separate component.
+      - name: Metal Toolchain
+        run: |
+          xcrun -f metal >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
+          xcrun -f metal
+
+      - name: Zig version from build.zig.zon
+        id: zig
+        run: echo "version=$(sed -n 's/.*minimum_zig_version = "\(.*\)".*/\1/p' build.zig.zon)" >> "$GITHUB_OUTPUT"
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ steps.zig.outputs.version }}
+
+      - name: Build GhosttyKit
+        run: |
+          zig build -Demit-xcframework=true -Demit-macos-app=false -Dxcframework-target=universal \
+            -Doptimize=ReleaseFast -Dsentry=false -Di18n=false
+
+      - name: Package
+        run: |
+          ditto -c -k --keepParent macos/GhosttyKit.xcframework GhosttyKit.xcframework.zip
+          swift package compute-checksum GhosttyKit.xcframework.zip > checksum.txt
+          shasum -a 256 GhosttyKit.xcframework.zip >> checksum.txt
+          cat checksum.txt
+          du -sh macos/GhosttyKit.xcframework GhosttyKit.xcframework.zip
+
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" GhosttyKit.xcframework.zip checksum.txt \
+            --title "$GITHUB_REF_NAME" \
+            --notes "GhosttyKit.xcframework (universal, ReleaseFast, no Sentry or i18n) built from ${GITHUB_SHA}. SwiftPM checksum is the first line of checksum.txt." \
+            --prerelease
