@@ -818,6 +818,9 @@ pub const Application = extern struct {
             .search_total => Action.searchTotal(target, value),
             .search_selected => Action.searchSelected(target, value),
 
+            // Not shown yet. Every full reset sends one, so don't warn.
+            .program_status => return false,
+
             // Unimplemented
             .secure_input,
             .close_all_windows,
@@ -830,7 +833,6 @@ pub const Application = extern struct {
             .check_for_updates,
             .undo,
             .redo,
-            .program_status,
             => {
                 log.warn("unimplemented action={}", .{action});
                 return false;
