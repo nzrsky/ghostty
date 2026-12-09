@@ -367,6 +367,12 @@ pub const Action = union(Key) {
     /// Set the application window theme for this session.
     set_window_theme: WindowTheme,
 
+    /// The running program sent a program status report (OSC 7501),
+    /// saying what it is doing: working, done, waiting on the user, and
+    /// so on. Each report replaces the record with the same id. How to
+    /// show it, if at all, is up to the apprt.
+    program_status: ProgramStatus,
+
     /// Sync with: ghostty_action_tag_e
     pub const Key = enum(c_int) {
         quit,
@@ -440,6 +446,7 @@ pub const Action = union(Key) {
         move_tab_to_new_window,
         resize_window,
         set_window_theme,
+        program_status,
 
         test "ghostty.h Action.Key" {
             try lib.checkGhosttyHEnum(Key, "GHOSTTY_ACTION_");
@@ -481,8 +488,10 @@ pub const Action = union(Key) {
         // At the time of writing, we don't promise ABI compatibility
         // so we can change this but I want to be aware of it.
         assert(@sizeOf(CValue) == switch (@sizeOf(usize)) {
-            4 => 24,
-            8 => 24,
+            // ProgramStatus.C is 28 bytes. Targets that align u64 to 8
+            // bytes round the union up to 32.
+            4 => if (@alignOf(u64) == 8) 32 else 28,
+            8 => 48,
             else => unreachable,
         });
     }
@@ -842,6 +851,191 @@ pub const DesktopNotification = struct {
             value.title,
             value.body,
         });
+    }
+};
+
+/// A program status report (OSC 7501). See
+/// `terminal.osc.program_status` for the protocol.
+///
+/// Text the program didn't send is an empty string. All strings are
+/// only valid for the duration of the action, so copy what you keep.
+pub const ProgramStatus = struct {
+    /// What the program is doing.
+    state: State,
+
+    /// What a blocked program needs from the user. Only set for the
+    /// `blocked` state; `none` otherwise, when the program didn't say, or
+    /// when it sent a kind we don't know.
+    kind: Kind = .none,
+
+    /// How far along the work is, from 0 through 100. Only set for the
+    /// `working` and `blocked` states; null means indeterminate.
+    progress: ?u8 = null,
+
+    /// Which record this report is about. Empty for the root record. A
+    /// `/` makes one record the child of another.
+    id: [:0]const u8 = "",
+
+    /// A stable, machine-matchable name for the program, such as
+    /// `cargo` or `claude-code`. Not a label; that is `title`.
+    app: [:0]const u8 = "",
+
+    /// A short label for the record, meant for people.
+    title: [:0]const u8 = "",
+
+    /// One line of text for people. Untrusted program output.
+    message: [:0]const u8 = "",
+
+    const program_status = terminal.osc.program_status;
+    const Report = program_status.Report;
+
+    /// Sync with: ghostty_action_program_status_state_e
+    pub const State = enum(c_int) {
+        idle,
+        working,
+        done,
+        blocked,
+        @"error",
+
+        /// Not a real state. Removes the record with this id and every
+        /// record beneath it. Without an id, removes every record.
+        clear,
+
+        test "ghostty.h ProgramStatus.State" {
+            try lib.checkGhosttyHEnum(State, "GHOSTTY_ACTION_PROGRAM_STATUS_STATE_");
+        }
+    };
+
+    /// Sync with: ghostty_action_program_status_kind_e
+    pub const Kind = enum(c_int) {
+        none,
+        permission,
+        question,
+        auth,
+
+        test "ghostty.h ProgramStatus.Kind" {
+            try lib.checkGhosttyHEnum(Kind, "GHOSTTY_ACTION_PROGRAM_STATUS_KIND_");
+        }
+    };
+
+    /// Storage for the text of a report, sized for the longest values
+    /// the parser accepts, plus the sentinel.
+    pub const Buffers = struct {
+        id: [program_status.max_id_bytes + 1]u8,
+        app: [program_status.max_app_bytes + 1]u8,
+        title: [program_status.max_title_bytes + 1]u8,
+        message: [program_status.max_msg_bytes + 1]u8,
+    };
+
+    /// Convert a parsed report. The strings point into `bufs`.
+    pub fn init(report: Report, bufs: *Buffers) ProgramStatus {
+        return .{
+            .state = switch (report.state) {
+                inline else => |tag| @field(State, @tagName(tag)),
+            },
+            .kind = if (report.readOption(.kind)) |kind| switch (kind) {
+                inline else => |tag| @field(Kind, @tagName(tag)),
+            } else .none,
+            .progress = report.readOption(.progress),
+            .id = copyZ(&bufs.id, report.readOption(.id) orelse ""),
+            .app = copyZ(&bufs.app, report.readOption(.app) orelse ""),
+            .title = textZ(report, .title, &bufs.title),
+            .message = textZ(report, .msg, &bufs.message),
+        };
+    }
+
+    fn copyZ(buf: []u8, value: []const u8) [:0]const u8 {
+        // The parser already enforced the length limits.
+        @memcpy(buf[0..value.len], value);
+        buf[value.len] = 0;
+        return buf[0..value.len :0];
+    }
+
+    fn textZ(
+        report: Report,
+        comptime option: program_status.Option,
+        buf: []u8,
+    ) [:0]const u8 {
+        // The buffer holds the longest text the parser accepts, so
+        // writing to it can't fail.
+        var writer: std.Io.Writer = .fixed(buf[0 .. buf.len - 1]);
+        report.writeText(option, &writer) catch unreachable;
+        const len = writer.buffered().len;
+        buf[len] = 0;
+        return buf[0..len :0];
+    }
+
+    // Sync with: ghostty_action_program_status_s
+    pub const C = extern struct {
+        state: State,
+        kind: Kind,
+        progress: i8,
+        id: [*:0]const u8,
+        app: [*:0]const u8,
+        title: [*:0]const u8,
+        message: [*:0]const u8,
+    };
+
+    pub fn cval(self: ProgramStatus) C {
+        return .{
+            .state = self.state,
+            .kind = self.kind,
+            .progress = if (self.progress) |v| @intCast(v) else -1,
+            .id = self.id.ptr,
+            .app = self.app.ptr,
+            .title = self.title.ptr,
+            .message = self.message.ptr,
+        };
+    }
+
+    test "init from a report" {
+        const testing = std.testing;
+
+        var p: terminal.osc.Parser = .init(testing.allocator);
+        defer p.deinit();
+
+        // msg is base64 for "Apply?"
+        p.nextSlice("7501;state=blocked:kind=permission:progress=40:" ++
+            "id=deploy/us-east:app=terraform:title=VVMgZWFzdA==:msg=QXBwbHk/");
+        const report = p.end('\x1b').?.program_status.report;
+
+        var bufs: Buffers = undefined;
+        const v: ProgramStatus = .init(report, &bufs);
+        try testing.expectEqual(State.blocked, v.state);
+        try testing.expectEqual(Kind.permission, v.kind);
+        try testing.expectEqual(@as(?u8, 40), v.progress);
+        try testing.expectEqualStrings("deploy/us-east", v.id);
+        try testing.expectEqualStrings("terraform", v.app);
+        try testing.expectEqualStrings("US east", v.title);
+        try testing.expectEqualStrings("Apply?", v.message);
+
+        const c = v.cval();
+        try testing.expectEqual(State.blocked, c.state);
+        try testing.expectEqual(Kind.permission, c.kind);
+        try testing.expectEqual(@as(i8, 40), c.progress);
+        try testing.expectEqualStrings("Apply?", std.mem.span(c.message));
+    }
+
+    test "init leaves absent values empty" {
+        const testing = std.testing;
+
+        var p: terminal.osc.Parser = .init(testing.allocator);
+        defer p.deinit();
+
+        // kind and progress are ignored for states that can't have them.
+        p.nextSlice("7501;state=done:kind=auth:progress=10");
+        const report = p.end('\x07').?.program_status.report;
+
+        var bufs: Buffers = undefined;
+        const v: ProgramStatus = .init(report, &bufs);
+        try testing.expectEqual(State.done, v.state);
+        try testing.expectEqual(Kind.none, v.kind);
+        try testing.expectEqual(@as(?u8, null), v.progress);
+        try testing.expectEqualStrings("", v.id);
+        try testing.expectEqualStrings("", v.app);
+        try testing.expectEqualStrings("", v.title);
+        try testing.expectEqualStrings("", v.message);
+        try testing.expectEqual(@as(i8, -1), v.cval().progress);
     }
 };
 

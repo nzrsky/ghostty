@@ -57,6 +57,30 @@ pub const Message = union(enum) {
         }
     };
 
+    /// A program status report (OSC 7501). The parser's report points
+    /// into its buffer, which the next sequence overwrites, so this
+    /// carries a copy of the already validated body across threads.
+    pub const ProgramStatus = struct {
+        state: terminal.osc.Command.ProgramStatus.State,
+        data: WriteReq,
+
+        pub fn init(
+            alloc: Allocator,
+            value: terminal.osc.Command.ProgramStatus.Report,
+        ) Allocator.Error!ProgramStatus {
+            return .{
+                .state = value.state,
+                .data = try .init(alloc, value.data),
+            };
+        }
+
+        /// The report again, for reading with `readOption` and
+        /// `writeText`. Valid until `data` is freed.
+        pub fn report(self: *const ProgramStatus) terminal.osc.Command.ProgramStatus.Report {
+            return .{ .state = self.state, .data = self.data.slice() };
+        }
+    };
+
     /// Set the title of the surface.
     /// TODO: we should change this to a "WriteReq" style structure in
     /// the termio message so that we can more efficiently send strings
@@ -140,6 +164,9 @@ pub const Message = union(enum) {
     /// Report the progress of an action using a GUI element
     progress_report: terminal.osc.Command.ProgressReport,
 
+    /// A program status report (OSC 7501) to forward to the apprt.
+    program_status: ProgramStatus,
+
     /// A command has started in the shell, start a timer.
     start_command,
 
@@ -168,6 +195,7 @@ pub const Message = union(enum) {
             .kitty_clipboard_write => |v| v.destroy(),
             .clipboard_write => |v| v.req.deinit(),
             .pwd_change => |v| v.deinit(),
+            .program_status => |v| v.data.deinit(),
             else => {},
         }
     }
@@ -353,4 +381,41 @@ test "Message deinit frees allocated write requests" {
         .req = try .init(testing.allocator, @as([]const u8, &data)),
     } };
     clipboard.deinit();
+}
+
+test "ProgramStatus survives the parser buffer" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    // A msg longer than WriteReq's inline storage, to cover the
+    // allocated case.
+    const text: [300]u8 = @splat('x');
+    const encoded = comptime e: {
+        const Encoder = std.base64.standard.Encoder;
+        var buf: [Encoder.calcSize(text.len)]u8 = undefined;
+        _ = Encoder.encode(&buf, &text);
+        break :e buf;
+    };
+
+    var p: terminal.osc.Parser = .init(alloc);
+    defer p.deinit();
+    p.nextSlice("7501;state=working:progress=7:app=cargo:msg=" ++ encoded);
+    const msg: Message.ProgramStatus = try .init(
+        alloc,
+        p.end('\x1b').?.program_status.report,
+    );
+    defer msg.data.deinit();
+    try testing.expect(msg.data == .alloc);
+
+    // The next sequence overwrites the parser's buffer.
+    p.reset();
+    p.nextSlice("7501;state=idle");
+    _ = p.end('\x1b');
+
+    var bufs: apprt.action.ProgramStatus.Buffers = undefined;
+    const action: apprt.action.ProgramStatus = .init(msg.report(), &bufs);
+    try testing.expectEqual(.working, action.state);
+    try testing.expectEqual(@as(?u8, 7), action.progress);
+    try testing.expectEqualStrings("cargo", action.app);
+    try testing.expectEqualStrings(&text, action.message);
 }

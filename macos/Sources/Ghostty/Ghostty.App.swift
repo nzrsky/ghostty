@@ -771,6 +771,11 @@ extension Ghostty {
             case GHOSTTY_ACTION_COPY_TITLE_TO_CLIPBOARD:
                 return copyTitleToClipboard(app, target: target)
 
+            case GHOSTTY_ACTION_PROGRAM_STATUS:
+                // Not shown yet. Programs may send these often, so don't
+                // log them as unknown.
+                return false
+
             default:
                 Ghostty.logger.warning("unknown action action=\(action.tag.rawValue, privacy: .public)")
                 return false

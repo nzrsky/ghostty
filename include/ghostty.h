@@ -968,6 +968,48 @@ typedef struct {
   uint64_t len;
 } ghostty_action_scrollbar_s;
 
+// apprt.action.ProgramStatus.State
+typedef enum {
+  GHOSTTY_ACTION_PROGRAM_STATUS_STATE_IDLE,
+  GHOSTTY_ACTION_PROGRAM_STATUS_STATE_WORKING,
+  GHOSTTY_ACTION_PROGRAM_STATUS_STATE_DONE,
+  GHOSTTY_ACTION_PROGRAM_STATUS_STATE_BLOCKED,
+  GHOSTTY_ACTION_PROGRAM_STATUS_STATE_ERROR,
+  // Not a real state: removes the record with this id and every record
+  // beneath it. With an empty id, removes every record.
+  GHOSTTY_ACTION_PROGRAM_STATUS_STATE_CLEAR,
+} ghostty_action_program_status_state_e;
+
+// apprt.action.ProgramStatus.Kind
+typedef enum {
+  GHOSTTY_ACTION_PROGRAM_STATUS_KIND_NONE,
+  GHOSTTY_ACTION_PROGRAM_STATUS_KIND_PERMISSION,
+  GHOSTTY_ACTION_PROGRAM_STATUS_KIND_QUESTION,
+  GHOSTTY_ACTION_PROGRAM_STATUS_KIND_AUTH,
+} ghostty_action_program_status_kind_e;
+
+// apprt.action.ProgramStatus.C
+//
+// A program status report (OSC 7501). Strings are never NULL: text the
+// program didn't send is an empty string. All strings are only valid
+// during the action callback.
+typedef struct {
+  ghostty_action_program_status_state_e state;
+  // Only set for BLOCKED, otherwise NONE.
+  ghostty_action_program_status_kind_e kind;
+  // -1 if indeterminate or not applicable, otherwise 0-100. Only set
+  // for WORKING and BLOCKED.
+  int8_t progress;
+  // The record this report is about. Empty for the root record.
+  const char* id;
+  // A stable, machine-matchable program name such as "claude-code".
+  const char* app;
+  // A short label for people.
+  const char* title;
+  // One line of text for people. Untrusted program output.
+  const char* message;
+} ghostty_action_program_status_s;
+
 // apprt.Action.Key
 typedef enum {
   GHOSTTY_ACTION_QUIT,
@@ -1041,6 +1083,7 @@ typedef enum {
   GHOSTTY_ACTION_MOVE_TAB_TO_NEW_WINDOW,
   GHOSTTY_ACTION_RESIZE_WINDOW,
   GHOSTTY_ACTION_SET_WINDOW_THEME,
+  GHOSTTY_ACTION_PROGRAM_STATUS,
 } ghostty_action_tag_e;
 
 typedef union {
@@ -1086,6 +1129,7 @@ typedef union {
   ghostty_action_readonly_e readonly;
   ghostty_action_open_config_e open_config;
   ghostty_action_window_theme_e set_window_theme;
+  ghostty_action_program_status_s program_status;
 } ghostty_action_u;
 
 typedef struct {

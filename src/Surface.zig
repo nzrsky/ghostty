@@ -1186,6 +1186,18 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
             };
         },
 
+        .program_status => |v| {
+            defer v.data.deinit();
+            var bufs: apprt.action.ProgramStatus.Buffers = undefined;
+            _ = self.rt_app.performAction(
+                .{ .surface = self },
+                .program_status,
+                .init(v.report(), &bufs),
+            ) catch |err| {
+                log.warn("apprt failed to report program status err={}", .{err});
+            };
+        },
+
         .selection_scroll_tick => |active| {
             self.selection_scroll_active = active;
             try self.selectionScrollTick();

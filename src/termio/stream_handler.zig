@@ -359,6 +359,7 @@ pub const StreamHandler = struct {
             .report_pwd => try self.reportPwd(value.url),
             .show_desktop_notification => try self.showDesktopNotification(value.title, value.body),
             .progress_report => self.progressReport(value),
+            .program_status => try self.programStatus(value),
             .start_hyperlink => try self.startHyperlink(value.uri, value.id),
             .clipboard_contents => try self.clipboardContents(value.kind, value.data),
             .semantic_prompt => try self.semanticPrompt(value),
@@ -388,7 +389,6 @@ pub const StreamHandler = struct {
             .title_pop,
             .kitty_dnd,
             .osc_unknown,
-            .program_status,
             => {},
         }
     }
@@ -950,6 +950,10 @@ pub const StreamHandler = struct {
 
         // Clear the progress bar
         self.progressReport(.{ .state = .remove });
+
+        // A full reset removes every program status record, as in
+        // libghostty-vt: a clear report without an id.
+        try self.programStatus(.{ .report = .{ .state = .clear } });
     }
 
     /// Record a Kitty clipboard protocol session grant so future
@@ -1955,6 +1959,34 @@ pub const StreamHandler = struct {
     fn progressReport(self: *StreamHandler, report: terminal.osc.Command.ProgressReport) void {
         self.surfaceMessageWriter(.{ .progress_report = report });
     }
+
+    /// Handle a program status sequence (OSC 7501).
+    fn programStatus(
+        self: *StreamHandler,
+        cmd: terminal.osc.Command.ProgramStatus,
+    ) !void {
+        switch (cmd) {
+            .report => |report| self.surfaceMessageWriter(.{
+                .program_status = try .init(self.alloc, report),
+            }),
+
+            .query => |terminator| self.programStatusQuery(terminator),
+        }
+    }
+
+    /// Answer the OSC 7501 support query with the same fixed bytes
+    /// libghostty-vt sends: `?` and the states and kinds we accept, ended
+    /// with the terminator the query used. Report contents are never
+    /// echoed.
+    fn programStatusQuery(self: *StreamHandler, terminator: terminal.osc.Terminator) void {
+        switch (terminator) {
+            inline else => |t| self.messageWriter(.{
+                .write_stable = "\x1b]7501;" ++
+                    terminal.osc.program_status.query_reply ++
+                    comptime t.string(),
+            }),
+        }
+    }
 };
 
 /// Returns the raw (percent-decoded) host of an OSC 7 URI.
@@ -2151,5 +2183,48 @@ test "tmux active_window notification is handled" {
     } };
     try handler.dcsCommand(&pane);
     try testing.expect(!handler.termio_messaged);
+    try testing.expect(mailbox.spsc.queue.pop(global.io()) == null);
+}
+
+test "program status query replies with the query's terminator" {
+    const testing = std.testing;
+
+    var mailbox = try termio.Mailbox.initSPSC(testing.allocator);
+    defer mailbox.deinit(testing.allocator);
+
+    var mutex: std.Io.Mutex = .init;
+    mutex.lockUncancelable(global.io());
+    defer mutex.unlock(global.io());
+
+    var renderer_state: renderer.State = .{
+        .mutex = &mutex,
+        .terminal = undefined,
+    };
+    var handler: StreamHandler = undefined;
+    handler.alloc = testing.allocator;
+    handler.termio_mailbox = &mailbox;
+    handler.renderer_state = &renderer_state;
+
+    inline for (.{
+        .{ "\x07", '\x07' },
+        .{ "\x1b\\", '\x1b' },
+    }) |case| {
+        var p: terminal.osc.Parser = .init(testing.allocator);
+        defer p.deinit();
+        p.nextSlice("7501;?");
+        handler.programStatusQuery(p.end(case[1]).?.program_status.query);
+
+        const msg = mailbox.spsc.queue.pop(global.io()).?;
+        defer msg.deinit();
+        switch (msg) {
+            .write_stable => |v| try testing.expectEqualStrings(
+                "\x1b]7501;?:states=idle,working,done,blocked,error" ++
+                    ":kinds=permission,question,auth" ++ case[0],
+                v,
+            ),
+            else => try testing.expect(false),
+        }
+    }
+
     try testing.expect(mailbox.spsc.queue.pop(global.io()) == null);
 }
